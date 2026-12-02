@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+outputs/
+runs/
+checkpoints/
+wandb/
+*.log
+embodiedbench/data
+embodiedbench/configs/plan_schema.json
+.pytest_cache/
+# the LIBERO-PRO install of libero/README.md, run from the repository root
+LIBERO-PRO/
+libero_data/
+libero_venv/
+libero_config/

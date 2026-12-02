@@ -1,0 +1,11 @@
+--- a/vllm/distributed/device_communicators/flashinfer_all_reduce.py
++++ b/vllm/distributed/device_communicators/flashinfer_all_reduce.py
+@@ -31,7 +31,7 @@
+     )
+ 
+     fi_ar_available = hasattr(flashinfer_comm, "allreduce_fusion")
+-except ImportError:
++except Exception:  # InSync patch: a flashinfer wheel built for another Python raises TypeError, not ImportError
+     pass
+ 
+ # Workspace for standalone allreduce and non-quant ar+rms fusion

@@ -1,0 +1,19 @@
+# RL env (Python 3.11, CUDA 13 wheels). verl 0.9.1 pins transformers<5.11; install 5.19.0 with an override:
+#   uv pip install -r requirements/train.txt --override <(echo transformers==5.19.0)
+# then: patches/apply.sh --venv <this venv>
+verl==0.9.1
+vllm==0.28.0
+torch==2.13.0
+transformers==5.19.0
+TransferQueue==0.1.10
+ray==2.58.0
+qwen-vl-utils==0.0.14
+xgrammar==0.2.3
+bitsandbytes==0.50.2
+pandas==3.0.5
+pyarrow==25.0.1
+requests
+wandb
+# Qwen3.5 Gated-DeltaNet kernels (without them FSDP phases run ~4x slower); causal-conv1d builds from source
+flash-linear-attention==0.5.2
+causal-conv1d==1.7.0

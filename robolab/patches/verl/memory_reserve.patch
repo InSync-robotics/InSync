@@ -1,0 +1,101 @@
+--- a/verl/workers/engine_workers.py
++++ b/verl/workers/engine_workers.py
+@@ -43,6 +43,37 @@
+ from verl.utils.py_functional import append_to_dict
+ from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
+ from verl.utils.torch_functional import allgather_dict_into_dict
++
++
++def _reserve(leave_env: str, ensure: bool = False) -> None:
++    """InSync patch: keep this rank's memory mapped between phases on a shared GPU node. If env `leave_env` is a
++    positive number of GB, allocate (free - that) bytes and free them without empty_cache, so the caching allocator
++    keeps the pages and only `leave_env` GB stay visible as free (room for the colocated vLLM engine)."""
++    leave = float(os.environ.get(leave_env, "0") or 0)
++    if leave <= 0:
++        return
++    free, _ = torch.cuda.mem_get_info()
++    if ensure and free < leave * (1 << 30):  # e.g. a resume loaded optimizer state outside the pool
++        aggressive_empty_cache(force_sync=True)
++        free, _ = torch.cuda.mem_get_info()
++    n = int(free - leave * (1 << 30))
++    if n > (1 << 30):
++        try:
++            t = torch.empty(n, dtype=torch.uint8, device="cuda")
++            del t
++        except torch.OutOfMemoryError:
++            pass
++
++
++def _phase_flush() -> None:
++    """InSync patch: between-phase allocator flush. With the reserve on, keep the memory (gc + sync only)."""
++    if float(os.environ.get("INSYNC_LEAVE_FREE_GB", "0") or 0) > 0:
++        import gc
++
++        gc.collect()
++        torch.cuda.synchronize()
++    else:
++        aggressive_empty_cache(force_sync=True)
+ from verl.workers.config import (
+     ActorConfig,
+     DistillationConfig,
+@@ -531,6 +562,7 @@
+ 
+     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+     def init_model(self):
++        _reserve("INSYNC_LEAVE_FREE_INIT_GB")  # InSync patch: claim the GPU before anything is loaded
+         model_config: HFModelConfig = omega_conf_to_dataclass(self.config.model)
+ 
+         # 1. build reference model
+@@ -682,13 +714,16 @@
+             )
+ 
+         # Free cached GPU memory so colocated vLLM processes can see it via cudaMemGetInfo
+-        aggressive_empty_cache(force_sync=True)
++        _phase_flush()  # InSync patch (was aggressive_empty_cache)
++        _reserve("INSYNC_LEAVE_FREE_INIT_GB", ensure=True)
+ 
+     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="ref"))
+     @DistProfiler.annotate(color="olive", role="ref_compute_log_prob")
+     @_with_routing_replay_flag(enabled=False)
+     def compute_ref_log_prob(self, data: TensorDict) -> TensorDict:
+         output = self.ref.infer_batch(data=data)
++        _phase_flush()  # InSync patch: fight allocator fragmentation next to the colocated vLLM
++        _reserve("INSYNC_LEAVE_FREE_GB")
+         return output.cpu() if output is not None else None
+ 
+     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+@@ -696,7 +731,8 @@
+     @_with_routing_replay_flag(enabled=True)
+     def compute_log_prob(self, data: TensorDict) -> TensorDict:
+         output = self.actor.infer_batch(data)
+-
++        _phase_flush()  # InSync patch: fight allocator fragmentation next to the colocated vLLM
++        _reserve("INSYNC_LEAVE_FREE_GB")
+         return output.cpu() if output is not None else None
+ 
+     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+@@ -704,12 +740,16 @@
+     @_with_routing_replay_flag(enabled=True)
+     def update_actor(self, data: TensorDict) -> TensorDict:
+         output = self.actor.train_mini_batch(data=data)
++        _phase_flush()  # InSync patch: fight allocator fragmentation next to the colocated vLLM
++        _reserve("INSYNC_LEAVE_FREE_GB")
+         return output.cpu() if output is not None else None
+ 
+     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
+         assert "actor" in self.role, "load_checkpoint only support actor role"
+         self.actor.load_checkpoint(local_path, hdfs_path, del_local_after_load)
++        _phase_flush()  # InSync patch: a resume can eat the margin the colocated vLLM needs
++        _reserve("INSYNC_LEAVE_FREE_INIT_GB", ensure=True)
+ 
+     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
+@@ -803,6 +843,7 @@
+ 
+         self.base_sync_done = True
+         set_expandable_segments(True)
++        _reserve("INSYNC_LEAVE_FREE_GB")  # InSync patch
+ 
+     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
+     def execute_checkpoint_engine(self, method: str, *args, **kwargs):

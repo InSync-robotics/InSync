@@ -1,0 +1,37 @@
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -1589,11 +1589,22 @@
+         """Compute the advantage of the batch."""
+         fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob", "values"]
+         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
++        # InSync: the per-turn credit fields the agent loop stores in extra_fields (read by
++        # compute_advantage_for_multi_trajectories); kept only when every row carries all of them.
++        extra = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=["extra_fields"])
++        extra = extra.pop("extra_fields").tolist()
++        turn_keys = ("turn_violations", "traj_success", "traj_p_eff")
++        if all(isinstance(e, dict) and all(e.get(k) is not None for k in turn_keys) for e in extra):
++            turn_fields = {k: np.array([e[k] for e in extra], dtype=object) for k in turn_keys}
++        else:
++            turn_fields = {}
++
+ 
+         response_mask = data["response_mask"]
+         data = DataProto(batch=data.to_padded_tensor())
+         data.batch["token_level_scores"] = data.batch["rm_scores"]
+         data.non_tensor_batch["uid"] = np.array(data.batch.pop("uid").tolist(), dtype=object)
++        data.non_tensor_batch.update(turn_fields)
+ 
+         # 1. apply kl penalty to rewards
+         if self.config.algorithm.use_kl_in_reward:
+@@ -1627,6 +1638,11 @@
+             norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
+             config=self.config.algorithm,
+         )
++        # InSync: whether per-turn credit was applied to this batch, and the mean advantage on violating / clean turns
++        for k, v in data.meta_info.items():
++            if k.startswith("insync_"):
++                metrics[f"insync/{k[len('insync_'):]}"] = v
++
+ 
+         # 4. write nested advantages and returns back to TransferQueue
+         fields = ["advantages", "returns"]

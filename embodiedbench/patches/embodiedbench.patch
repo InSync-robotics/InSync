@@ -1,0 +1,659 @@
+InSync changes to EmbodiedBench at commit 9be4e980e9cd6bcb38373cd4aab7c32724bdd401, as a zero-context diff.
+Apply it with patches/apply.sh --eb <EmbodiedBench>: without context lines the patch is only correct on the unmodified
+files of that commit, which apply.sh verifies (the index lines carry the blob ids before and after).
+
+diff --git a/embodiedbench/envs/eb_alfred/EBAlfEnv.py b/embodiedbench/envs/eb_alfred/EBAlfEnv.py
+index fb54f5de4fd8d0d5342c6902a5c6eb0bbcdadb8d..6dc27cbfb0eb57bee4da67b4d83fe021a7a2ab17 100644
+--- a/embodiedbench/envs/eb_alfred/EBAlfEnv.py
++++ b/embodiedbench/envs/eb_alfred/EBAlfEnv.py
+@@ -30 +30,139 @@
+-X_DISPLAY = '1'
++X_DISPLAY = os.environ.get('EB_X_DISPLAY', '1')  # "1.<screen>" renders THOR on that X screen's GPU (InSync's configs/xorg.conf.example: one screen per GPU)
++THOR_WINDOW_PITCH = int(os.environ.get('EB_X_PITCH', '520'))   # Unity window is 500x500
++
++
++def _slot_xy(scr, slot):
++    """Top-left corner of tile `slot`: row-major over the screen, skipping the tiles a new Unity
++    window covers while it starts up (it appears centred on the screen, e.g. (1798,1798) on
++    4096x4096, until _place_thor_window moves it) so a neighbour's start-up never intrudes."""
++    cols = max(1, scr.width_in_pixels // THOR_WINDOW_PITCH)
++    rows = max(1, scr.height_in_pixels // THOR_WINDOW_PITCH)
++    cx, cy = (scr.width_in_pixels - 500) // 2, (scr.height_in_pixels - 500) // 2
++    k = 0
++    for s in range(cols * rows):
++        x, y = (s % cols) * THOR_WINDOW_PITCH, (s // cols) * THOR_WINDOW_PITCH
++        if x < cx + 500 and x + 500 > cx and y < cy + 500 and y + 500 > cy:
++            continue   # start-up position of new windows
++        if k == slot:
++            return x, y
++        k += 1
++    raise RuntimeError(f'EB_X_SLOT={slot} does not fit on {scr.width_in_pixels}x{scr.height_in_pixels} '
++                       f'(only {k} usable tiles of {THOR_WINDOW_PITCH}px); use another screen')
++
++
++def _place_thor_window(unity_pid, x_display, slot, timeout_s=30.0):
++    """Move the Unity window belonging to `unity_pid` to tile `slot` of the X screen so that
++    concurrent THOR instances never overlap (overlapping windows read back the top window's
++    frame). Tiles are THOR_WINDOW_PITCH apart, row-major, as many per row as the screen fits."""
++    import time as _time
++    from Xlib import display as _Xd
++    d = _Xd.Display(':' + str(x_display))
++    scr = d.screen()
++    x, y = _slot_xy(scr, slot)
++    net_pid = d.intern_atom('_NET_WM_PID')
++    deadline = _time.time() + timeout_s
++    while _time.time() < deadline:
++        found = []
++        def walk(w):
++            try:
++                p = w.get_full_property(net_pid, 0)
++                if p and int(p.value[0]) == int(unity_pid):
++                    found.append(w)
++                for k in w.query_tree().children:
++                    walk(k)
++            except Exception:
++                pass
++        walk(scr.root)
++        if found:
++            # the X server applies the move asynchronously; poll until the geometry shows it
++            for _ in range(20):
++                for w in found:
++                    w.configure(x=x, y=y)
++                d.sync()
++                _time.sleep(0.25)
++                g = found[0].get_geometry()
++                if (g.x, g.y) == (x, y):
++                    return {'display': d, 'windows': found, 'x': x, 'y': y, 'pid': int(unity_pid),
++                            'x_display': x_display, 'slot': slot}
++            raise RuntimeError(f'THOR window for pid {unity_pid} did not move to ({x},{y}); at ({g.x},{g.y})')
++        _time.sleep(0.5)
++    raise RuntimeError(f'no X window with _NET_WM_PID={unity_pid} on :{x_display} within {timeout_s}s')
++
++
++def _tile_rect(x_display, slot):
++    from Xlib import display as _Xd
++    d = _Xd.Display(':' + str(x_display))
++    x, y = _slot_xy(d.screen(), slot)
++    return d, x, y
++
++
++def _tile_intruders(d, x, y, own_pid):
++    """Mapped top-level windows of other processes that overlap tile (x, y). Any of them corrupts this
++    instance's frames, above or below it in the stacking order (the back buffer is shared per screen)."""
++    net_pid = d.intern_atom('_NET_WM_PID')
++    out = []
++    for w in d.screen().root.query_tree().children:
++        try:
++            g = w.get_geometry()
++            if g.x >= x + THOR_WINDOW_PITCH or g.x + g.width <= x or g.y >= y + THOR_WINDOW_PITCH or g.y + g.height <= y:
++                continue
++            if w.get_attributes().map_state != 2:      # IsViewable
++                continue
++            p = w.get_full_property(net_pid, 0)
++            pid = int(p.value[0]) if p else None
++            if own_pid is not None and pid == int(own_pid):
++                continue
++            out.append((w, pid, (g.x, g.y, g.width, g.height)))
++        except Exception:
++            pass
++    return out
++
++
++def _clear_tile(x_display, slot, own_pid=None, wait_s=15.0):
++    """Make sure nothing else renders into this instance's tile. Orphaned THOR processes (parent
++    gone, re-parented to pid 1) left behind by killed workers are reaped; anything else is a live
++    process sharing the tile, which is a configuration error -> raise rather than corrupt frames."""
++    import time as _time
++    import signal as _signal
++    d, x, y = _tile_rect(x_display, slot)
++    killed, foreign = [], []
++    for w, pid, geo in _tile_intruders(d, x, y, own_pid):
++        ours = False
++        try:
++            with open(f'/proc/{pid}/stat') as f:
++                st = f.read()
++            comm = st[st.index('(') + 1:st.rindex(')')]
++            ppid = int(st[st.rindex(')') + 2:].split()[1])
++            # orphan (parent gone) or this process's own previous THOR still shutting down
++            ours = 'thor' in comm.lower() and ppid in (1, os.getpid())
++        except Exception:
++            pass
++        if ours:
++            try:
++                os.kill(pid, _signal.SIGKILL)
++            except ProcessLookupError:
++                pass
++            killed.append(pid)
++        elif pid is not None and not os.path.exists(f'/proc/{pid}'):
++            # the owning process is gone but its window is still mapped (X client teardown lags a
++            # SIGKILL): destroy the client so the tile frees instead of failing the worker
++            try:
++                d.kill_client(w)
++                d.sync()
++                killed.append(pid)
++            except Exception:
++                foreign.append((pid, geo))
++        else:
++            foreign.append((pid, geo))
++    # a window outlives its process by a moment (X connection teardown): wait before judging
++    deadline = _time.time() + wait_s
++    while _time.time() < deadline and _tile_intruders(d, x, y, own_pid):
++        _time.sleep(0.25)
++    left = _tile_intruders(d, x, y, own_pid)
++    if left:
++        raise RuntimeError(f'X tile {slot} on :{x_display} ({x},{y}) is in use by pids '
++                           f'{[b[1] for b in left]} (windows at {[b[2] for b in left]}, reaped {killed}); '
++                           f'another THOR sharing a tile corrupts frames')
++    if killed:
++        print(f'[EBAlfEnv] reaped THOR {killed} on tile {slot} of :{x_display}', flush=True)
++    d.close()
+@@ -37,0 +176,3 @@
++# [insync] ALFRED-train splits (replay_*, written by insync_eb.prepare_alfred, loaded via ALFRED_SPLIT_PATH).
++# Accepting this prefix leaves the six eval subsets untouched.
++_TRAIN_SHARD_PREFIX = ('replay_',)
+@@ -104,0 +246,5 @@
++        # [insync] overlapping Unity windows read back each other's pixels: EB_X_SLOT=<k> gives this THOR its own
++        # tile of the X screen, cleared of orphaned THORs first and checked before and after every reset/step.
++        self._thor_tile = None
++        if os.environ.get('EB_X_SLOT') is not None:
++            _clear_tile(X_DISPLAY, int(os.environ['EB_X_SLOT']))
+@@ -105,0 +252,3 @@
++        if os.environ.get('EB_X_SLOT') is not None:
++            self._thor_tile = _place_thor_window(self.env.unity_pid, X_DISPLAY, int(os.environ['EB_X_SLOT']))
++            self._check_tile_intruders()
+@@ -108 +257 @@
+-        assert eval_set in ValidEvalSets
++        assert eval_set in ValidEvalSets or eval_set.startswith(_TRAIN_SHARD_PREFIX)
+@@ -109,0 +259 @@
++        self.eval_set = eval_set          # [insync] recorded in probe reset rows (per-subset scoring)
+@@ -256,0 +407,5 @@
++        # [insync] reset per episode (stock EB carries them over): put_count_dict decides when a failed put
++        # force-drops the held object, `sliced` biases pick-up towards sliced instances.
++        self.env.put_count_dict = {}
++        self.env.sliced = False
++        self.env.cur_receptacle = None
+@@ -264,0 +420,89 @@
++    def _ensure_thor_tile(self):
++        """Before every reset/step: re-place the window if Unity moved it back or THOR restarted with a new pid."""
++        t = self._thor_tile
++        if not t:
++            return
++        try:
++            if t['pid'] != int(self.env.unity_pid):
++                raise LookupError('thor restarted')
++            g = t['windows'][0].get_geometry()
++            if (g.x, g.y) != (t['x'], t['y']):
++                for w in t['windows']:
++                    w.configure(x=t['x'], y=t['y'])
++                t['display'].sync()
++                g = t['windows'][0].get_geometry()
++                if (g.x, g.y) != (t['x'], t['y']):
++                    raise LookupError('window did not move back')
++        except Exception:
++            self._thor_tile = _place_thor_window(self.env.unity_pid, t['x_display'], t['slot'])
++        self._check_tile_intruders()
++
++    def _check_tile_intruders(self):
++        """Raise if another process's window overlaps this tile (its renders replace ours in the
++        shared back buffer). Orphaned THORs are reaped first; a live intruder is fatal."""
++        t = self._thor_tile
++        if not t:
++            return
++        # the window itself must be on its tile: a drifted window reads foreign pixels even when the tile is empty
++        try:
++            g = t['windows'][0].get_geometry()
++        except Exception as e:
++            raise RuntimeError(f'THOR window query failed on :{t["x_display"]} tile {t["slot"]}: {e}')
++        if (g.x, g.y) != (t['x'], t['y']):
++            # our own window off its tile is recoverable: move it back (an intruder below is fatal)
++            import time as _t
++            for _ in range(4):
++                try:
++                    for w in t['windows']:
++                        w.configure(x=t['x'], y=t['y'])
++                    t['display'].sync()
++                except Exception:
++                    break
++                _t.sleep(0.25)
++                try:
++                    g = t['windows'][0].get_geometry()
++                except Exception:
++                    break
++                if (g.x, g.y) == (t['x'], t['y']):
++                    break
++            if (g.x, g.y) != (t['x'], t['y']):
++                try:                      # last resort: the full placement routine, which polls and raises
++                    self._thor_tile = t = _place_thor_window(self.env.unity_pid, t['x_display'], t['slot'])
++                    g = t['windows'][0].get_geometry()
++                except Exception:
++                    pass
++            if (g.x, g.y) != (t['x'], t['y']):
++                raise RuntimeError(f'THOR window left its tile: at ({g.x},{g.y}), tile {t["slot"]} is '
++                                   f'({t["x"]},{t["y"]}) on :{t["x_display"]}; frame integrity lost '
++                                   f'(repair attempted)')
++        bad = _tile_intruders(t['display'], t['x'], t['y'], t['pid'])
++        if bad:
++            _clear_tile(t['x_display'], t['slot'], t['pid'])   # reaps orphans or raises
++            bad = _tile_intruders(t['display'], t['x'], t['y'], t['pid'])
++            if bad:
++                raise RuntimeError(f'X tile {t["slot"]} on :{t["x_display"]} shared with pids '
++                                   f'{[b[1] for b in bad]}; frame integrity lost')
++
++    def snapshot(self):
++        """[insync] Ground-truth state from THOR metadata after the last reset/step; the verifier and
++        the RL reward are computed from these snapshots, not from action strings."""
++        md = self.env.last_event.metadata
++        inv = md.get('inventoryObjects') or []
++        held = inv[0] if inv else None
++        ag = md.get('agent', {})
++        pos = ag.get('position', {})
++        opened, sliced = [], []
++        for o in md.get('objects', []):
++            if o.get('openable') and o.get('isOpen'):
++                opened.append(o['objectId'])
++            if o.get('isSliced'):
++                sliced.append(o['objectId'])
++        return {
++            'held': held['objectType'] if held else None,
++            'pos': [round(pos.get('x', 0), 3), round(pos.get('z', 0), 3)],
++            'rot': round(ag.get('rotation', {}).get('y', 0), 1),
++            'horizon': round(ag.get('cameraHorizon', 0), 1),
++            'open_ids': sorted(opened),
++            'sliced_ids': sorted(sliced),
++        }
++
+@@ -271,0 +516 @@
++        self._ensure_thor_tile()
+@@ -276,0 +522,2 @@
++        if os.environ.get('EB_DETERMINISTIC_PHYSICS') == '1':   # [insync] render once per step
++            self.env.step(dict(action='Pass'))
+@@ -279,0 +527 @@
++        self._check_tile_intruders()   # an intruder that appeared during the reset owns this frame
+@@ -282,0 +531,11 @@
++        obs['snap'] = self.snapshot()   # [insync] initial ground-truth state
++        # [insync] EB_PROBE_LOG (read by insync_eb.score): a reset row marks each episode boundary
++        _probe = os.environ.get('EB_PROBE_LOG')
++        if _probe:
++            try:
++                with open(_probe, 'a', encoding='utf-8') as _pf:
++                    json.dump({'_probe_event': 'reset', 'instruction': self.episode_language_instruction,
++                               'subset': self.eval_set, 'snap': obs['snap']}, _pf)
++                    _pf.write('\n')
++            except Exception as _e:
++                print(f'[insync] EB_PROBE_LOG write failed: {_e}', flush=True)
+@@ -293,0 +553 @@
++        self._ensure_thor_tile()
+@@ -318,0 +579,2 @@
++        if os.environ.get('EB_DETERMINISTIC_PHYSICS') == '1':   # [insync] render once per step
++            self.env.step(dict(action='Pass'))
+@@ -321,0 +584 @@
++        self._check_tile_intruders()   # an intruder that appeared during the step owns this frame
+@@ -340,0 +604 @@
++        info['snap'] = self.snapshot()   # [insync] ground-truth state after this action
+@@ -341,0 +606,9 @@
++        # [insync] EB_PROBE_LOG (read by insync_eb.score): one row per step, whoever drives the env
++        _probe = os.environ.get('EB_PROBE_LOG')
++        if _probe:
++            try:
++                with open(_probe, 'a', encoding='utf-8') as _pf:
++                    json.dump(info, _pf, ensure_ascii=False, default=str)
++                    _pf.write('\n')
++            except Exception as _e:
++                print(f'[insync] EB_PROBE_LOG write failed: {_e}', flush=True)
+diff --git a/embodiedbench/envs/eb_alfred/thor_connector.py b/embodiedbench/envs/eb_alfred/thor_connector.py
+index c6228d0d1089c7f0cd5145a1f92e18e391154f50..b2e51c9ff39c9513e54b466c3d3033fe6ba1432e 100644
+--- a/embodiedbench/envs/eb_alfred/thor_connector.py
++++ b/embodiedbench/envs/eb_alfred/thor_connector.py
+@@ -18,0 +19,291 @@
++
++# [insync] deterministic physics (EB_DETERMINISTIC_PHYSICS=1). Stock THOR runs Unity physics in real time between
++# commands, so the same action sequence gives different frames and poses in different processes. Here auto-simulation
++# is paused and, after every state-changing command, physics advances in fixed 20 ms steps until nothing moves
++# (bounded); the command's own verdict (lastActionSuccess, errorMessage, actionReturn) is kept on the returned event.
++import ai2thor.controller as _ac
++_SETTLE_SKIP = {'AdvancePhysicsStep', 'PausePhysicsAutoSim', 'UnpausePhysicsAutoSim',
++                'GetReachablePositions', 'Pass', 'Reset',
++                # agent and camera commands move no object: nothing to settle
++                'TeleportFull', 'Teleport', 'RotateLeft', 'RotateRight', 'LookUp', 'LookDown',
++                'MoveAhead', 'MoveBack', 'MoveLeft', 'MoveRight', 'RotateHand', 'MoveHandAhead',
++                'MoveHandBack', 'MoveHandLeft', 'MoveHandRight', 'MoveHandUp', 'MoveHandDown'}
++_orig_controller_step = _ac.Controller.step
++
++
++def _insync_pause(ctrl):
++    """PutObject (and maybe other commands) turns auto-simulation back on: re-pause before every run of physics steps."""
++    return _orig_controller_step(ctrl, dict(action='PausePhysicsAutoSim', renderImage=False))
++
++
++def _insync_phys_step(ctrl):
++    """one fixed 20 ms physics step; a failure is a bug, never ignored"""
++    ev = _orig_controller_step(ctrl, dict(action='AdvancePhysicsStep', timeStep=0.02, renderImage=False))
++    if not ev.metadata['lastActionSuccess']:
++        _insync_pause(ctrl)
++        ev = _orig_controller_step(ctrl, dict(action='AdvancePhysicsStep', timeStep=0.02, renderImage=False))
++        if not ev.metadata['lastActionSuccess']:
++            raise RuntimeError('AdvancePhysicsStep failed: ' + ev.metadata.get('errorMessage', '')[:120])
++    return ev
++
++
++def _insync_canonical_y(ctrl, x, z, y):
++    """floor height of the reachable-grid position the agent stands on (canonical), else y"""
++    rp = getattr(ctrl, 'reachable_positions', None)
++    if rp is not None and len(rp):
++        d = np.abs(rp[:, 0] - x) + np.abs(rp[:, 2] - z)
++        j = int(np.argmin(d))
++        if d[j] < 1e-3:
++            return float(rp[j, 1])
++    return y
++
++
++def _insync_settle(ctrl, ev, name, pin_agent=None):
++    ctrl._insync_in_settle = True
++    try:
++        _insync_pause(ctrl)
++        last = ev
++        for i in range(150):   # at least 2 and at most 150 steps (3 s)
++            last = _insync_phys_step(ctrl)
++            pinned_ids = getattr(ctrl, '_insync_pinned_objects', None) or {}
++            if i + 1 >= 2 and not any(o.get('isMoving') for o in last.metadata['objects'] if o['objectId'] not in pinned_ids):
++                break
++        # canonically dropped objects can creep by millimetres in later settles: keep them where they were placed
++        # until they are picked up again
++        pinned = getattr(ctrl, '_insync_pinned_objects', None)
++        if pinned:
++            for oid, (px_, py_, pz_, yaw_) in list(pinned.items()):
++                o = next((o for o in last.metadata['objects'] if o['objectId'] == oid), None)
++                if o is None or o.get('isPickedUp'):
++                    pinned.pop(oid, None)
++                    continue
++                dy_ = abs(o['rotation']['y'] - yaw_) % 360
++                if max(abs(o['position']['x'] - px_), abs(o['position']['y'] - py_), abs(o['position']['z'] - pz_)) > 0.0005 \
++                        or min(dy_, 360 - dy_) > 0.05 or min(o['rotation']['x'], 360 - o['rotation']['x']) > 0.05 \
++                        or min(o['rotation']['z'], 360 - o['rotation']['z']) > 0.05:
++                    last = _orig_controller_step(ctrl, dict(action='TeleportObject', objectId=oid, x=px_, y=py_, z=pz_,
++                                                            rotation=dict(x=0, y=yaw_, z=0), forceAction=True, renderImage=False))
++        # re-pin the agent to its pre-settle pose (set by the command itself): PhysX nudges its capsule
++        # nondeterministically during the settle steps, which moves the camera
++        if name not in ('Initialize',):
++            ag = pin_agent or ev.metadata.get('agent') or {}
++            pos, rot = ag.get('position'), ag.get('rotation')
++            if pos and rot:
++                px, pz = round(pos['x'], 4), round(pos['z'], 4)
++                py = round(_insync_canonical_y(ctrl, px, pz, pos['y']), 4)
++                pin = _orig_controller_step(ctrl, dict(
++                    action='TeleportFull', x=px, y=py, z=pz, renderImage=False,
++                    rotation=dict(x=0.0, y=round(rot['y'], 1), z=0.0), horizon=round(ag.get('cameraHorizon', 0.0), 1),
++                    forceAction=True))
++                if pin.metadata['lastActionSuccess']:
++                    last = pin
++        for k in ('lastActionSuccess', 'errorMessage', 'errorCode', 'actionReturn', 'lastAction'):
++            if k in ev.metadata:
++                last.metadata[k] = ev.metadata[k]
++        ctrl.last_event = last
++        ctrl.last_action = ctrl._insync_pending_action
++        return last
++    finally:
++        ctrl._insync_in_settle = False
++
++
++def _insync_deterministic_drop(ctrl):
++    """DropHandObject replacement: the stock drop releases the object with the hand's velocity, and the same drop
++    lands somewhere different every time. Canonical rule: the object comes to rest upright below the hand, on the
++    highest receptacle surface under it (else the floor), released by a stationary put onto the nearest receptacle
++    (zero velocity) and then teleported there."""
++    md = ctrl.last_event.metadata
++    inv = md.get('inventoryObjects') or []
++    if not inv:
++        return _orig_controller_step(ctrl, dict(action='DropHandObject', forceAction=True))
++    held_id = inv[0]['objectId']
++    held = next((o for o in md['objects'] if o['objectId'] == held_id), None)
++    if held is None or not (held.get('objectBounds') or {}).get('objectBoundsCorners'):
++        return _orig_controller_step(ctrl, dict(action='DropHandObject', forceAction=True))
++    corners = held['objectBounds']['objectBoundsCorners']
++    ys = [k['y'] for k in corners]
++    half = (max(ys) - min(ys)) / 2.0
++    off = held['position']['y'] - (min(ys) + half)          # pivot offset from the bounds centre
++    yaw = round(md['agent']['rotation']['y'], 1)
++    # rest spot: below the hand, but at least (capsule radius + object half-extent + margin) from the
++    # agent centre, so the agent never stands on what it just dropped (a capsule resting on an
++    # object gets nudged nondeterministically by PhysX)
++    xs_, zs_ = [k['x'] for k in corners], [k['z'] for k in corners]
++    half_xz = max(max(xs_) - min(xs_), max(zs_) - min(zs_)) / 2.0
++    ax, az = md['agent']['position']['x'], md['agent']['position']['z']
++    rad0 = math.radians(yaw)
++    d_hand = math.hypot(held['position']['x'] - ax, held['position']['z'] - az)
++    d = max(d_hand, 0.30 + half_xz)
++    hx, hz = round(ax + d * math.sin(rad0), 3), round(az + d * math.cos(rad0), 3)
++    # highest receptacle surface under the hand (xz inside its bounds, top below the hand)
++    surface = 0.0
++    for o in md['objects']:
++        if not o.get('receptacle') or o['objectId'] == held_id or o.get('pickupable'):
++            continue
++        cs = (o.get('objectBounds') or {}).get('objectBoundsCorners')
++        if not cs:
++            continue
++        xs, zs, oys = [k['x'] for k in cs], [k['z'] for k in cs], [k['y'] for k in cs]
++        if min(xs) <= hx <= max(xs) and min(zs) <= hz <= max(zs) and max(oys) < held['position']['y'] - half:
++            surface = max(surface, max(oys))
++    ty = round(surface + half + off + 0.005, 4)
++    # release with zero velocity: stationary put onto the nearest receptacle that accepts it; if none
++    # does, fall back to the physics drop and let it come to rest (velocity ~0) before teleporting.
++    parked = False
++    for r in sorted([o for o in md['objects'] if o.get('receptacle') and o['objectId'] != held_id],
++                    key=lambda o: (o['distance'], o['objectId'])):
++        ev = _orig_controller_step(ctrl, dict(action='PutObject', objectId=held_id, receptacleObjectId=r['objectId'],
++                                              forceAction=True, placeStationary=True, renderImage=False))
++        if ev.metadata['lastActionSuccess']:
++            parked = True
++            break
++    if not parked:
++        # no receptacle accepts a stationary put (large objects): a zero-force throw, else the physics drop. The
++        # released object stays kinematic while physics is paused; it is pinned to its canonical spot below.
++        ev = _orig_controller_step(ctrl, dict(action='ThrowObject', moveMagnitude=0.0, forceAction=True, renderImage=False))
++        if not ev.metadata['lastActionSuccess'] or ev.metadata.get('inventoryObjects'):
++            ev = _orig_controller_step(ctrl, dict(action='DropHandObject', forceAction=True, renderImage=False))
++            if not ev.metadata['lastActionSuccess']:
++                return ev
++    # canonical rest pose; if the spot is occupied (object pushed away), try a few deterministic alternatives
++    rad = math.radians(yaw)
++    fx, fz = math.sin(rad), math.cos(rad)
++    cands = [(hx, hz)]
++    for dist in (0.15, 0.3, 0.45):
++        cands += [(round(hx + dist * fx, 3), round(hz + dist * fz, 3)), (round(hx + dist * fz, 3), round(hz - dist * fx, 3)),
++                  (round(hx - dist * fz, 3), round(hz + dist * fx, 3)), (round(hx - dist * fx, 3), round(hz - dist * fz, 3))]
++    def _obj(ev):
++        return next((o for o in ev.metadata['objects'] if o['objectId'] == held_id), None)
++
++    def _rot_ok(o):
++        dy = abs(o['rotation']['y'] - yaw) % 360
++        return min(dy, 360 - dy) < 1.0 and min(o['rotation']['x'], 360 - o['rotation']['x']) < 1.0 \
++            and min(o['rotation']['z'], 360 - o['rotation']['z']) < 1.0
++
++    # geometric pre-check (no physics, so neighbours are never disturbed by trial placements): the
++    # object's box at the candidate must not intersect any other object's bounds except its support
++    sx, sz = (max(xs_) - min(xs_)) / 2.0 + 0.01, (max(zs_) - min(zs_)) / 2.0 + 0.01
++    others = []
++    for o in md['objects']:
++        if o['objectId'] == held_id:
++            continue
++        cs = (o.get('objectBounds') or {}).get('objectBoundsCorners')
++        if not cs:
++            continue
++        oxs, oys, ozs = [k['x'] for k in cs], [k['y'] for k in cs], [k['z'] for k in cs]
++        if o.get('receptacle') and not o.get('pickupable') and abs(max(oys) - surface) < 0.02 and surface > 0:
++            continue                                   # the support surface itself
++        others.append((min(oxs), max(oxs), min(oys), max(oys), min(ozs), max(ozs), o['objectType']))
++    y_lo, y_hi = ty - off - half + 0.002, ty - off + half
++
++    def _free(cx, cz):
++        for (x0, x1, y0, y1, z0, z1, _) in others:
++            if cx + sx > x0 and cx - sx < x1 and y_hi > y0 and y_lo < y1 and cz + sz > z0 and cz - sz < z1:
++                return False
++        return True
++
++    cands = [c for c in cands if _free(*c)] or cands[:1]
++    for cx, cz in cands:
++        # a spot is free if the pinned object stays within 1 cm and its pose stops changing (isMoving alone is
++        # unreliable); a spot that pushes it away is occupied. Re-pinning bleeds off residual velocity.
++        ok = False
++        for _ in range(6):
++            ev = _orig_controller_step(ctrl, dict(action='TeleportObject', objectId=held_id, x=cx, y=ty, z=cz,
++                                                  rotation=dict(x=0, y=yaw, z=0), forceAction=True, renderImage=False))
++            if not ev.metadata['lastActionSuccess']:
++                break
++            prev, stable, pushed = None, 0, False
++            for it in range(12):
++                ev = _insync_phys_step(ctrl)
++                o = _obj(ev)
++                if o is None:
++                    pushed = True
++                    break
++                p = (o['position']['x'], o['position']['y'], o['position']['z'], o['rotation']['x'], o['rotation']['y'], o['rotation']['z'])
++                drift = max(abs(p[0] - cx), abs(p[2] - cz))
++                if drift > 0.01 or not _rot_ok(o) or abs(p[1] - ty) > 0.006:   # >6 mm up = resting on something
++                    pushed = True
++                    break
++                if prev is not None and max(abs(p[j] - prev[j]) for j in range(3)) < 0.0005 \
++                        and max(min(abs(p[j] - prev[j]) % 360, 360 - abs(p[j] - prev[j]) % 360) for j in range(3, 6)) < 0.05:
++                    stable += 1
++                else:
++                    stable = 0
++                prev = p
++                if stable >= 3:
++                    ok = True
++                    break
++            if pushed or ok:
++                break
++        if not ok:
++            continue
++        # final canonical pin: exactly the target pose, confirmed to hold for two steps
++        ev = _orig_controller_step(ctrl, dict(action='TeleportObject', objectId=held_id, x=cx, y=ty, z=cz,
++                                              rotation=dict(x=0, y=yaw, z=0), forceAction=True))
++        for _ in range(2):
++            ev = _insync_phys_step(ctrl)
++        o = _obj(ev)
++        if o and max(abs(o['position']['x'] - cx), abs(o['position']['z'] - cz)) < 0.001 and abs(o['position']['y'] - ty) < 0.006 and _rot_ok(o):
++            ev.metadata['lastAction'] = 'DropHandObject'
++            if not hasattr(ctrl, '_insync_pinned_objects'):
++                ctrl._insync_pinned_objects = {}
++            ctrl._insync_pinned_objects[held_id] = (cx, ty, cz, yaw)   # re-pinned after every settle until picked up
++            return ev
++    return ctrl.last_event   # no free canonical spot
++
++
++def _round_teleport(action):
++    """sub-1e-6 object pose differences reach the look-at rotation of a teleport and shift the camera
++    by a fraction of a pixel (whole-frame edge differences); round the pose to 0.1 deg / 1e-4 m"""
++    a = dict(action)
++    for k in ('x', 'y', 'z'):
++        if isinstance(a.get(k), float):
++            a[k] = round(a[k], 4)
++    r = a.get('rotation')
++    if isinstance(r, dict):
++        a['rotation'] = {kk: (round(vv, 1) if isinstance(vv, float) else vv) for kk, vv in r.items()}
++    elif isinstance(r, float):
++        a['rotation'] = round(r, 1)
++    if isinstance(a.get('horizon'), float):
++        a['horizon'] = round(a['horizon'], 1)
++    return a
++
++
++def _det_controller_step(self, action, raise_for_failure=False):
++    det = getattr(self, '_insync_det_physics', False) and not getattr(self, '_insync_in_settle', False)
++    name = action.get('action') if isinstance(action, dict) else action
++    if det and name == 'PutObject' and 'placeStationary' not in action:
++        action = dict(action, placeStationary=True)      # kinematic placement: no PhysX settle
++    if det and name in ('TeleportFull', 'Teleport'):
++        action = _round_teleport(action)
++    # render once per env step: every command skips the image; EBAlfEnv.step/reset issue one final 'Pass' that renders it
++    if det and isinstance(action, dict) and name not in ('Initialize', 'Pass') and 'renderImage' not in action:
++        action = dict(action, renderImage=False)
++    if det and name == 'Initialize':
++        # a new episode (EB issues Initialize on every reset/restore): the canonical-drop registry of the
++        # previous episode must not re-pin same-named objects of the next one (long-lived eval/pool workers)
++        self._insync_pinned_objects = {}
++    if det and name == 'DropHandObject':
++        pre_agent = (self.last_event.metadata.get('agent') if self.last_event is not None else None)
++        self._insync_in_settle = True
++        try:
++            ev = _insync_deterministic_drop(self)
++        finally:
++            self._insync_in_settle = False
++        self.last_action = action
++        self._insync_pending_action = action
++        return _insync_settle(self, ev, name, pin_agent=pre_agent)   # the drop's internal physics steps nudge the agent
++    if det and name in ('OpenObject', 'CloseObject'):
++        # THOR's open/close collision check needs physics events, which do not fire while auto-simulation is paused:
++        # animate with it on, as stock THOR does; the settle below pauses it again
++        _orig_controller_step(self, dict(action='UnpausePhysicsAutoSim', renderImage=False))
++    ev = _orig_controller_step(self, action, raise_for_failure)
++    if not det or name in _SETTLE_SKIP:
++        return ev
++    self._insync_pending_action = self.last_action
++    return _insync_settle(self, ev, name)
++
++
++_ac.Controller.step = _det_controller_step
++
++
+@@ -26 +317,2 @@
+-        self.font = ImageFont.truetype("/usr/share/fonts/truetype/ubuntu/UbuntuMono-B.ttf", 24)
++        self._insync_det_physics = os.environ.get('EB_DETERMINISTIC_PHYSICS') == '1'   # [insync]
++        self.font = ImageFont.load_default()   # [insync] Ubuntu Mono is missing on some hosts; only the unused write_step_on_img draws text
+@@ -67,0 +360,18 @@
++        if getattr(self, '_insync_det_physics', False):
++            # [insync] never navigate onto an object lying on the floor: PhysX nudges an agent standing on it
++            excl = []
++            for o in self.last_event.metadata['objects']:
++                if o.get('pickupable') and not o.get('isPickedUp') and o['position']['y'] < 0.5 and not o.get('parentReceptacles'):
++                    cs = (o.get('objectBounds') or {}).get('objectBoundsCorners')
++                    if cs:
++                        xs, zs = [k['x'] for k in cs], [k['z'] for k in cs]
++                        excl.append((o['position']['x'], o['position']['z'], 0.25 + max(max(xs) - min(xs), max(zs) - min(zs)) / 2.0))
++            if excl:
++                rp = self.reachable_positions
++                keep = np.ones(len(rp), dtype=bool)
++                for ex, ez, r in excl:
++                    keep &= np.hypot(rp[:, 0] - ex, rp[:, 2] - ez) > r
++                if keep.sum() > nth:
++                    sub = rp[keep]
++                    d, i = spatial.KDTree(sub).query(loc, k=nth + 1)
++                    return sub[i[nth - 1]]
+diff --git a/embodiedbench/evaluator/eb_alfred_evaluator.py b/embodiedbench/evaluator/eb_alfred_evaluator.py
+index 81ce222420bd4f726e0d390023096981f92dd8ff..577459c3d77c7fa0926aa5106e5f87d8248c14c9 100644
+--- a/embodiedbench/evaluator/eb_alfred_evaluator.py
++++ b/embodiedbench/evaluator/eb_alfred_evaluator.py
+@@ -151,0 +152,7 @@
++                    # [insync] the stock loop retried forever: after EB_MAX_EPISODE_ERRORS errors the episode fails
++                    episode_info['errors'] = episode_info.get('errors', 0) + 1
++                    if episode_info['errors'] >= int(os.environ.get('EB_MAX_EPISODE_ERRORS', '3')):
++                        print(f"Episode abandoned after {episode_info['errors']} errors: {e}")
++                        info = {'task_success': 0.0, 'task_progress': 0.0,
++                                'env_step': self.env._current_step, 'error': str(e)[:200]}
++                        break
+diff --git a/embodiedbench/evaluator/eb_habitat_evaluator.py b/embodiedbench/evaluator/eb_habitat_evaluator.py
+index b1f6b6fbddb48bcb26ce22e21f1c899457c70449..b134bfd667b55f0c778ff71e1086ba7ceaff14e9 100644
+--- a/embodiedbench/evaluator/eb_habitat_evaluator.py
++++ b/embodiedbench/evaluator/eb_habitat_evaluator.py
+@@ -66,0 +67,5 @@
++            # optional upper bound so a subset can be split across worker processes
++            end_epi_index = self.config.get('end_epi_index', None)
++            if end_epi_index is not None:
++                self.env.number_of_episodes = min(self.env.number_of_episodes, int(end_epi_index))
++
+diff --git a/embodiedbench/planner/remote_model.py b/embodiedbench/planner/remote_model.py
+index 597f54f15c259cd92c84dba3320ae99e6de30b4b..970f792c1faa19bcefec79938dd07666866bb40a 100644
+--- a/embodiedbench/planner/remote_model.py
++++ b/embodiedbench/planner/remote_model.py
+@@ -88 +88 @@
+-            elif "Qwen3-VL" in self.model_name:
++            elif "Qwen3-VL" in self.model_name or "RoboAgent" in self.model_name:   # [insync] our local vLLM server
+@@ -229,0 +230,4 @@
++        # [insync] EB_DISABLE_THINKING=1: render the chat template with thinking disabled (as in SFT and RL)
++        extra_body = {}
++        if os.environ.get("EB_DISABLE_THINKING") == "1":
++            extra_body["chat_template_kwargs"] = {"enable_thinking": False}
+@@ -235 +239,2 @@
+-            max_tokens=max_completion_tokens
++            max_tokens=max_completion_tokens,
++            extra_body=extra_body,

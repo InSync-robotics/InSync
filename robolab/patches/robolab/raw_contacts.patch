@@ -1,0 +1,14 @@
+diff --git a/policies/volo/metadata.py b/policies/volo/metadata.py
+index 83ff9b8..1328542 100644
+--- a/policies/volo/metadata.py
++++ b/policies/volo/metadata.py
+@@ -155,6 +155,9 @@ class OrchestratorMetadataMixin:
+         contacts and no grasp are reported even if the contact sensor fires.
+         """
+         contacts = list(robot.get("objects_in_contact", []))
++        # InSync patch: keep the ungated contact list; wide objects (mugs, big cubes) are held below the 25% closure
++        # gate, so the world-state judge needs the raw contacts + gripper_closedness to tell held from empty
++        robot["raw_contacts"] = list(contacts)
+         if float(robot.get("gripper_closedness", 0.0)) > GRASP_CLOSEDNESS_THRESHOLD:
+             robot["grasped_object"] = contacts[0] if contacts else None
+             robot["objects_in_contact"] = contacts

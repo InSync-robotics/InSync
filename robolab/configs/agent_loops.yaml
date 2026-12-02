@@ -1,0 +1,3 @@
+# verl agent-loop registry (actor_rollout_ref.rollout.agent.agent_loop_config_path); robolab/ must be on PYTHONPATH.
+- name: robolab_nextgoal
+  _target_: insync_robolab.agent_loop.RoboLabNextGoalAgentLoop

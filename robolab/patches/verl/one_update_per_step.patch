@@ -1,0 +1,43 @@
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -1694,7 +1694,9 @@
+             "distillation_use_topk": distillation_use_topk,
+             "distillation_only": distillation_only,
+             "global_batch_size": ppo_mini_batch_size,
+-            "mini_batch_size": ppo_mini_batch_size,
++            # InSync patch: a fixed NUMBER of mini-batches (1) instead of a size in rows. Multi-turn emits one row
++            # per turn, so a row-sized mini-batch made the update count depend on the turn count.
++            "num_mini_batch": 1,
+             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
+             "seed": self.config.actor_rollout_ref.actor.data_loader_seed,
+             "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
+@@ -1761,6 +1763,29 @@
+                 spec_accepts = [extra_field["spec_num_accepted_tokens"] for extra_field in extra_fields]
+                 spec_verifies = [extra_field["spec_num_verify_steps"] for extra_field in extra_fields]
+ 
++        # InSync patch: log every numeric key of extra_fields["reward_extra_info"] (written by the agent loop) as
++        # reward/<key>/mean; the v1 loop does not log them itself.
++        try:
++            _extra = tq.kv_batch_get(
++                keys=batch.keys, partition_id=batch.partition_id, select_fields=["extra_fields"]
++            ).pop("extra_fields").tolist()
++            _acc: dict[str, list[float]] = defaultdict(list)
++            for _i, _ef in enumerate(_extra):
++                if not bool(non_padding_mask[_i]) or not isinstance(_ef, dict):
++                    continue
++                for _k, _v in (_ef.get("reward_extra_info") or {}).items():
++                    if _k in ("score", "acc") or isinstance(_v, str) or _v is None:
++                        continue
++                    try:
++                        _acc[_k].append(float(_v))
++                    except (TypeError, ValueError):
++                        pass
++            for _k, _vals in _acc.items():
++                if _vals:
++                    metrics[f"reward/{_k}/mean"] = float(np.mean(_vals))
++        except Exception as _e:  # metrics only
++            logger.warning(f"reward extra metrics skipped: {_e}")
++
+         data = data.to_padded_tensor()
+         data["token_level_scores"] = data["rm_scores"]
+         if "token_level_rewards" not in data:

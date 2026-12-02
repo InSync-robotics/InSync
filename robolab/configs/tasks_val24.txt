@@ -1,0 +1,26 @@
+# Validation for checkpoint selection: the 23 training tasks + UnstackRubiksCubeTask (24 x 3 episodes, default instruction).
+# task_name	scene	difficulty	num_subtasks	episode_s
+BowlInBinTask	bin_mug_mustard_marker_bowl.usda	simple	1	60
+BowlStackingLeftOnRightTask	bowls_2_table.usda	simple	1	20
+BowlStackingRightOnLeftTask	bowls_2_table.usda	simple	1	20
+CannedFoodInBinTask	bin_condiments.usda	simple	1	60
+ClampInRightBinTask	tools_container.usda	simple	1	60
+FoodPacking1CansTask	foodpacking_1bin_1box_1can.usda	simple	1	60
+FruitsMovingOrangeOrLimeTask	fruits_in_basket.usda	simple	1	60
+GrabAFruitTask	breakfast_table.usda	simple	1	30
+LargerObjectRaisinBoxInBinTask	butter_raisin_box_grey_bin.usda	simple	1	30
+MouseOnKeyboardTask	workdesk.usda	simple	1	60
+MustardInLeftBinTask	two_bin.usda	simple	1	30
+PickGlassesTask	workdesk.usda	simple	2	30
+PutBowlOnShelfTopTask	shelf_mugs_jug_bowl.usda	simple	1	60
+RedDishesInBinTask	rubiks_cube_banana_bowl_mug_bin.usda	simple	2	60
+ReorientRedMugTask	mugs4_measuringcup_drill_bowl.usda	moderate	1	60
+RubiksCubeBehindBowlTask	rubiks_cube_banana_bowl.usda	moderate	3	30
+RubiksCubeThenBananaTask	rubiks_cube_banana_bowl.usda	simple	2	60
+SmallerObjectButterInBinTask	butter_raisin_box_grey_bin.usda	simple	1	30
+Stack3RubiksCubeTask	rubiks_cube_3.usda	moderate	2	60
+StackWhiteMugsTask	mugs4_measuringcup_drill_bowl.usda	moderate	2	60
+StackYellowOnRedTask	toys_cleanup.usda	moderate	2	60
+UnstackRubiksCubeTask	mug_banana_ketchup_bowl_rubiks3_bin.usda	moderate	2	90
+WhiteMugsInBinTask	mugs2_bananas2_ketchup_rubiks3_bin.usda	simple	2	60
+WoodSpatulaToBowlTask	fruits_in_basket.usda	simple	1	60

@@ -1,0 +1,5 @@
+# verl agent loops (rollout.agent.agent_loop_config_path). The repo's embodiedbench/ dir must be on PYTHONPATH.
+- name: eb_alfred_multiturn
+  _target_: insync_eb.agent_loop.EBAlfredMultiTurnAgentLoop
+- name: eb_alfred_singleturn
+  _target_: insync_eb.agent_loop.EBAlfredSingleTurnAgentLoop

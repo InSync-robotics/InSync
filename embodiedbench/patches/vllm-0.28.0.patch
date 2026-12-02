@@ -1,0 +1,14 @@
+
+--- a/vllm/distributed/device_communicators/flashinfer_all_reduce.py
++++ b/vllm/distributed/device_communicators/flashinfer_all_reduce.py
+@@ -31,7 +31,9 @@
+     )
+ 
+     fi_ar_available = hasattr(flashinfer_comm, "allreduce_fusion")
+-except ImportError:
++except Exception:
++    # InSync: on Python 3.11 flashinfer.comm raises TypeError (not ImportError) at import, which killed every
++    # tensor-parallel rollout worker. FlashInfer all-reduce is off by default; fall back as for any missing backend.
+     pass
+ 
+ # Workspace for standalone allreduce and non-quant ar+rms fusion

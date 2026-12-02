@@ -1,0 +1,198 @@
+diff --git a/vlm_orchestrator/cli.py b/vlm_orchestrator/cli.py
+index 3732007..30888d0 100644
+--- a/vlm_orchestrator/cli.py
++++ b/vlm_orchestrator/cli.py
+@@ -221,6 +221,20 @@ def main():
+              "history (0 = unlimited, default). Oldest image dropped when "
+              "exceeded.",
+     )
++    parser.add_argument(
++        "--next-goal-wrist",
++        action="store_true",
++        help="Next-goal mode (v1_freeform): also send the current full-res "
++             "wrist image after the current exterior image.",
++    )
++    parser.add_argument(
++        "--next-goal-history-width",
++        type=int,
++        default=0,
++        help="Next-goal mode: downscale the HISTORY images sent to the VLM to "
++             "this width (aspect kept, PIL bilinear, as the InSync RL pool's "
++             "history frames). 0 = full res.",
++    )
+     parser.add_argument(
+         "--vla-capabilities",
+         default=None,
+@@ -1004,6 +1018,8 @@ def _build_strategy(args):
+             task_type=getattr(args, "next_goal_task_type", None),
+             max_history_images=getattr(args, "next_goal_max_history", 5),
+             vla_capabilities=getattr(args, "vla_capabilities", None),
++            wrist_image=getattr(args, "next_goal_wrist", False),
++            history_width=getattr(args, "next_goal_history_width", 0),
+         )
+         return NextGoalStrategy(ctx, config)
+ 
+diff --git a/vlm_orchestrator/gt_metrics/detectors.py b/vlm_orchestrator/gt_metrics/detectors.py
+index 9c9e633..5d244b9 100644
+--- a/vlm_orchestrator/gt_metrics/detectors.py
++++ b/vlm_orchestrator/gt_metrics/detectors.py
+@@ -1059,6 +1059,11 @@ def _gt_summary_for(
+             "grasped_object": robot.get("grasped_object"),
+             "objects_in_contact": robot.get("objects_in_contact", []),
+             "gripper_width": robot.get("gripper_width"),
++            # InSync patch: end-effector position, raw gripper closure and ungated contacts, so the world-state judge
++            # can tell a held object from an empty gripper (wide objects never pass the 25% closure gate)
++            "ee_pos": [float(x) for x in robot["ee_pos"]] if robot.get("ee_pos") is not None else None,
++            "gripper_closedness": float(robot["gripper_closedness"]) if robot.get("gripper_closedness") is not None else None,
++            "raw_contacts": [str(c) for c in robot["raw_contacts"]] if robot.get("raw_contacts") is not None else None,
+         },
+     }
+     if _structured_task_checks(gt):
+diff --git a/vlm_orchestrator/strategies/next_goal.py b/vlm_orchestrator/strategies/next_goal.py
+index 536303a..29acfd2 100644
+--- a/vlm_orchestrator/strategies/next_goal.py
++++ b/vlm_orchestrator/strategies/next_goal.py
+@@ -164,6 +164,7 @@ def _build_context_description(
+     num_history_images: int,
+     num_current_images: int,
+     task_type: str | None = None,
++    wrist: bool = False,
+ ) -> str:
+     """Build a description of the context being provided to the model.
+ 
+@@ -186,7 +187,18 @@ def _build_context_description(
+         parts.append(task_context)
+ 
+     # Describe images
+-    if num_history_images > 0 and num_current_images > 0:
++    if wrist:
++        # The current state is two views, exterior then wrist; history = exterior.
++        cams = "the exterior scene camera first, then the camera on the robot's wrist."
++        if num_history_images > 0:
++            parts.append(
++                f"You are provided with {num_history_images + 2} images in total: "
++                f"the first {num_history_images} images show the history of past states (exterior scene camera), "
++                f"and the last 2 images show the current state of the robot: {cams}"
++            )
++        else:
++            parts.append(f"You are provided with 2 images showing the current state of the robot: {cams}")
++    elif num_history_images > 0 and num_current_images > 0:
+         parts.append(
+             f"You are provided with {num_history_images + num_current_images} images in total: "
+             f"the first {num_history_images} images show the history of past states, "
+@@ -225,6 +237,7 @@ def next_action_template_v1_freeform(
+     num_history_images: int = 0,
+     num_current_images: int = 0,
+     task_type: str | None = None,
++    wrist: bool = False,
+ ) -> str:
+     """Freeform template with structured CoT output (observation, progress, reasoning, instruction).
+ 
+@@ -246,7 +259,7 @@ def next_action_template_v1_freeform(
+     _ = subtask_candidates  # Not used in freeform mode
+ 
+     context_description = _build_context_description(
+-        history_text, num_history_images, num_current_images, task_type
++        history_text, num_history_images, num_current_images, task_type, wrist=wrist
+     )
+ 
+     format_example = {
+@@ -701,6 +714,18 @@ class NextGoalConfig:
+     ~1200 input tokens, so 17 images ≈ 10 s/call — acceptable for offline eval.
+     """
+ 
++    wrist_image: bool = False
++    """Also send the current full-resolution wrist image
++    (``observation/wrist_image_left_raw``) right after the current exterior
++    image.  History stays exterior-only.  ``v1_freeform`` template only.
++    """
++
++    history_width: int = 0
++    """Downscale history images to this width before sending
++    (PIL bilinear, aspect kept; matches the RL pool's history frames).
++    0 = full resolution.  The current exterior + wrist images stay native.
++    """
++
+     vla_capabilities: str | None = None
+     """Optional description of VLA capabilities to include in the system
+     prompt. When set, the orchestrator will tailor its subgoal instructions
+@@ -746,6 +771,8 @@ class NextGoalStrategy(OrchestrationStrategy):
+                 f"Valid options: {list(NEXT_ACTION_TEMPLATE)}"
+             )
+         self._template_fn = NEXT_ACTION_TEMPLATE[config.template_name]
++        if config.wrist_image and config.template_name != "v1_freeform":
++            raise ValueError("--next-goal-wrist needs --next-goal-template v1_freeform")
+         self._parser_fn = NEXT_ACTION_PARSER[config.template_name]
+         self._subtask_candidates: list[str] = get_subtask_candidates(config.task_type)
+ 
+@@ -984,18 +1011,31 @@ class NextGoalStrategy(OrchestrationStrategy):
+         # counts; text history is left empty because checkpoint images are
+         # the primary history signal.
+         num_history = len(self._history_images)
++        wrist = None
++        if self.config.wrist_image:
++            wrist = obs.get("observation/wrist_image_left_raw")
++            if not isinstance(wrist, np.ndarray):   # never fall back to the 224x224 policy copy
++                raise RuntimeError("--next-goal-wrist: observation/wrist_image_left_raw missing "
++                                   "(needs the VoloPi0Client that forwards *_raw images)")
+         prompt_text = self._template_fn(
+             goal=state.original_instruction,
+             subtask_candidates=self._subtask_candidates or None,
+             history_text="",
+             num_history_images=num_history,
+-            num_current_images=1,
++            num_current_images=1 if wrist is None else 2,
+             task_type=self.config.task_type,
++            **({} if wrist is None else {"wrist": True}),
+         )
+ 
+         # user_content: history images (oldest→newest) + current image + text
+         user_content: list[dict] = []
++        hw = self.config.history_width
+         for hist_img in self._history_images:
++            if hw and hist_img.shape[1] > hw:
++                from PIL import Image as _PILImage
++                h0, w0 = hist_img.shape[:2]
++                hist_img = np.asarray(_PILImage.fromarray(hist_img.astype(np.uint8)).resize(
++                    (hw, int(h0 * hw / w0)), _PILImage.BILINEAR))
+             user_content.append({
+                 "type": "image_url",
+                 "image_url": {
+@@ -1008,10 +1048,17 @@ class NextGoalStrategy(OrchestrationStrategy):
+                 "url": f"data:image/jpeg;base64,{encode_image_b64(image)}"
+             },
+         })
++        if wrist is not None:
++            user_content.append({
++                "type": "image_url",
++                "image_url": {
++                    "url": f"data:image/jpeg;base64,{encode_image_b64(wrist)}"
++                },
++            })
+         user_content.append({"type": "text", "text": prompt_text})
+ 
+         # Save images to disk for inspection (only when episode_log_dir is set).
+-        self._save_vlm_images(state, self._history_images, self._all_history_images, image)
++        self._save_vlm_images(state, self._history_images, self._all_history_images, image, wrist)
+ 
+         # VLM call
+         system_prompt = self._build_system_prompt()
+@@ -1103,6 +1150,7 @@ class NextGoalStrategy(OrchestrationStrategy):
+         vlm_history: list[np.ndarray],
+         all_history: list[np.ndarray],
+         current_image: np.ndarray,
++        current_wrist: np.ndarray | None = None,
+     ) -> None:
+         """Save the images for this prediction step.
+ 
+@@ -1132,6 +1180,10 @@ class NextGoalStrategy(OrchestrationStrategy):
+             PILImage.fromarray(current_image).save(
+                 os.path.join(step_dir, "current.jpg")
+             )
++            if current_wrist is not None:
++                PILImage.fromarray(current_wrist).save(
++                    os.path.join(step_dir, "current_wrist.jpg")
++                )
+             for i, img in enumerate(vlm_history):
+                 PILImage.fromarray(img).save(
+                     os.path.join(step_dir, f"vlm_history_{i:02d}.jpg")

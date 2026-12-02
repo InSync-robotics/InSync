@@ -1,0 +1,67 @@
+--- a/verl/trainer/ppo/v1/utils.py
++++ b/verl/trainer/ppo/v1/utils.py
+@@ -15,6 +15,7 @@
+ from typing import Any
+ 
+ import numpy as np
++import os
+ import torch
+ 
+ from verl.protocol import DataProto
+@@ -210,6 +211,56 @@
+ 
+     # scatter final scores to all rows in batch data
+     scores = final_scores[row_to_local_index]
++
++    # InSync: multi-turn credit. Each turn is its own row, so the trajectory advantage A_i = R_i - Rbar is split over
++    # its K_i turns (summing to A_i) instead of being replicated on every turn.
++    #   INSYNC_CREDIT=episode: A_i / K_i on every turn.
++    #   INSYNC_CREDIT=turn (default, turn-level credit): (S_i - Sbar)/K_i - P_i * w_it + Pbar/K_i with
++    #     w_it = v_it/V_i (1/K_i when V_i = 0), where P_i = S_i - R_i is the effective (success-floored) penalty, so
++    #     violating turns carry the penalty. Needs per-row turn_violations / traj_success / traj_p_eff (set by the
++    #     agent loop); a multi-turn batch without them is an error (it would silently train with episode credit).
++    # Finally every row is scaled by Kbar = rows / sessions, so token-mean aggregation keeps the single-turn
++    # gradient scale (K_i = Kbar = 1 for single-turn rollouts, where nothing changes).
++    session_rows = Counter(row_session_keys)
++    scores = scores * torch.tensor([1.0 / session_rows[k] for k in row_session_keys], dtype=scores.dtype,
++                                   device=scores.device)
++    ntb = getattr(data, "non_tensor_batch", {}) or {}
++    tv, ts, tpe = ntb.get("turn_violations"), ntb.get("traj_success"), ntb.get("traj_p_eff")
++    credit = os.environ.get("INSYNC_CREDIT", "turn")
++    if credit not in ("episode", "turn"):
++        raise ValueError(f"INSYNC_CREDIT={credit!r}: expected 'episode' or 'turn'")
++    has_fields = tv is not None and ts is not None and tpe is not None and len(tv) == len(row_session_keys)
++    if credit == "turn" and not has_fields and len(row_session_keys) > len(session_rows):
++        raise RuntimeError("INSYNC_CREDIT=turn, but this multi-turn batch has no turn_violations / traj_success / "
++                           "traj_p_eff fields (agent loop extra_fields -> trainer_base._compute_advantage)")
++    data.meta_info["insync_per_turn_credit"] = float(credit == "turn" and has_fields)
++    if credit == "turn" and has_fields:
++        tv = [int(x) for x in tv]
++        sess_v, sess_s, sess_p, sess_uid = {}, {}, {}, {}
++        for i, sk in enumerate(row_session_keys):
++            sess_v[sk] = sess_v.get(sk, 0) + tv[i]
++            sess_s[sk] = float(ts[i])
++            sess_p[sk] = float(tpe[i])
++            sess_uid[sk] = batch_keys[i].rsplit("_", 2)[0]
++        by_uid: dict[str, list[str]] = {}
++        for sk, u in sess_uid.items():
++            by_uid.setdefault(u, []).append(sk)
++        sbar = {u: sum(sess_s[k] for k in ks) / len(ks) for u, ks in by_uid.items()}
++        pbar = {u: sum(sess_p[k] for k in ks) / len(ks) for u, ks in by_uid.items()}
++        rows = []
++        for i, sk in enumerate(row_session_keys):
++            u, k_i, v_i = sess_uid[sk], session_rows[sk], sess_v[sk]
++            w = (tv[i] / v_i) if v_i > 0 else (1.0 / k_i)
++            rows.append((sess_s[sk] - sbar[u]) / k_i - sess_p[sk] * w + pbar[u] / k_i)
++        scores = torch.tensor(rows, dtype=scores.dtype, device=scores.device)
++    kbar = len(row_session_keys) / max(1, len(session_rows))
++    scores = scores * kbar
++    if data.meta_info["insync_per_turn_credit"]:   # mean advantage the actor sees on turns with / without a violation
++        bad = [tv[i] > 0 for i in range(len(row_session_keys))]
++        for name, sel in (("violating", True), ("clean", False)):
++            vals = [float(a) for a, b in zip(scores.tolist(), bad) if b == sel]
++            if vals:
++                data.meta_info[f"insync_adv_{name}_turn"] = float(np.mean(vals))
+     scores = scores.unsqueeze(-1) * data.batch["response_mask"]
+ 
+     data.batch["advantages"] = scores

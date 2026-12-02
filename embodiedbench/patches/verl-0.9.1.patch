@@ -1,0 +1,277 @@
+--- a/verl/models/transformers/qwen3_5.py
++++ b/verl/models/transformers/qwen3_5.py
+@@ -38,6 +38,49 @@
+ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+ 
+ 
++# InSync: transformers >= 5.11 shims for verl's Qwen3.5 monkeypatch (verl 0.9.1 targets < 5.11). The decoder layer's
++# `layer_type` became `block_type`, and the GatedDeltaNet kernels are module-level functions instead of instance
++# attributes. Add class-level fallbacks resolved as transformers <= 5.10 did (fla / causal_conv1d, else torch).
++def _insync_install_transformers_shims() -> None:
++    import inspect
++
++    try:
++        from causal_conv1d import causal_conv1d_fn as _conv_fn
++        from causal_conv1d import causal_conv1d_update as _conv_update
++    except Exception:  # optional dependency, exactly like transformers <= 5.10's is_fast_path_available
++        _conv_fn = _conv_update = None
++    try:
++        _m = import_module("transformers.models.qwen3_5.modeling_qwen3_5")
++    except Exception:
++        return
++    try:
++        from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _chunk_rule
++        from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule as _recurrent_rule
++    except Exception:
++        _chunk_rule = getattr(_m, "torch_chunk_gated_delta_rule", None)
++        _recurrent_rule = getattr(_m, "torch_recurrent_gated_delta_rule", None)
++    layer_cls = getattr(_m, "Qwen3_5DecoderLayer", None)
++    if layer_cls is not None and not hasattr(layer_cls, "layer_type"):
++        try:
++            renamed = "self.block_type" in inspect.getsource(layer_cls.__init__)
++        except (OSError, TypeError):
++            renamed = False
++        if renamed:
++            layer_cls.layer_type = property(lambda self: self.block_type)
++    gdn_cls = getattr(_m, "Qwen3_5GatedDeltaNet", None)
++    for name, fn in (
++        ("causal_conv1d_fn", _conv_fn),
++        ("causal_conv1d_update", _conv_update),
++        ("chunk_gated_delta_rule", _chunk_rule),
++        ("recurrent_gated_delta_rule", _recurrent_rule),
++    ):
++        if gdn_cls is not None and not hasattr(gdn_cls, name):
++            setattr(gdn_cls, name, staticmethod(fn) if fn is not None else None)
++
++
++_insync_install_transformers_shims()
++
++
+ def _call_accepts_kwarg(fn, name: str) -> bool:
+     params = signature(fn).parameters
+     return name in params or any(param.kind == param.VAR_KEYWORD for param in params.values())
+--- a/verl/trainer/ppo/v1/agent_loop_tq.py
++++ b/verl/trainer/ppo/v1/agent_loop_tq.py
+@@ -68,6 +68,13 @@
+             repetition_penalty=1.0,
+             logprobs=config.calculate_log_probs,
+         )
++        # InSync: VERL_STRUCTURED_JSON=<schema.json> constrains rollouts to the plan JSON schema (as at eval time).
++        _sj = os.environ.get("VERL_STRUCTURED_JSON")
++        if _sj:
++            import json as _json
++
++            with open(_sj) as _f:
++                sampling_params["structured_outputs"] = {"json": _json.load(_f)}
+ 
+         # override sampling params for validation
+         if validate:
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -1744,11 +1744,21 @@
+         """Compute the advantage of the batch."""
+         fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob", "values"]
+         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
++        # InSync: the per-turn credit fields the agent loop stores in extra_fields (read by
++        # compute_advantage_for_multi_trajectories); kept only when every row carries all of them.
++        extra = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=["extra_fields"])
++        extra = extra.pop("extra_fields").tolist()
++        turn_keys = ("turn_violations", "traj_success", "traj_p_eff")
++        if all(isinstance(e, dict) and all(e.get(k) is not None for k in turn_keys) for e in extra):
++            turn_fields = {k: np.array([e[k] for e in extra], dtype=object) for k in turn_keys}
++        else:
++            turn_fields = {}
+ 
+         response_mask = data["response_mask"]
+         data = DataProto(batch=data.to_padded_tensor())
+         data.batch["token_level_scores"] = data.batch["rm_scores"]
+         data.non_tensor_batch["uid"] = np.array(data.batch.pop("uid").tolist(), dtype=object)
++        data.non_tensor_batch.update(turn_fields)
+ 
+         # 1. apply kl penalty to rewards
+         if self.config.algorithm.use_kl_in_reward:
+@@ -1782,6 +1792,10 @@
+             norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
+             config=self.config.algorithm,
+         )
++        # InSync: whether per-turn credit was applied to this batch, and the mean advantage on violating / clean turns
++        for k, v in data.meta_info.items():
++            if k.startswith("insync_"):
++                metrics[f"insync/{k[len('insync_'):]}"] = v
+ 
+         # 4. write nested advantages and returns back to TransferQueue
+         fields = ["advantages", "returns"]
+@@ -1849,7 +1863,9 @@
+             "distillation_use_topk": distillation_use_topk,
+             "distillation_only": distillation_only,
+             "global_batch_size": ppo_mini_batch_size,
+-            "mini_batch_size": ppo_mini_batch_size,
++            # InSync: one optimizer update per step whatever the number of rows. A multi-turn rollout emits one row
++            # per turn, so a mini-batch size counted in rows would give 2-5 updates per step, varying with turn count.
++            "num_mini_batch": 1,
+             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
+             "seed": self.config.actor_rollout_ref.actor.data_loader_seed,
+             "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
+@@ -1916,6 +1932,18 @@
+                 spec_accepts = [extra_field["spec_num_accepted_tokens"] for extra_field in extra_fields]
+                 spec_verifies = [extra_field["spec_num_verify_steps"] for extra_field in extra_fields]
+ 
++        # InSync: log the numeric reward_extra_info keys as reward/<key>/mean (means over turn rows, i.e. turn-weighted).
++        reward_info = defaultdict(list)
++        extra = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=["extra_fields"])
++        for i, e in enumerate(extra.pop("extra_fields").tolist()):
++            if not bool(non_padding_mask[i]) or not isinstance(e, dict):
++                continue
++            for k, v in (e.get("reward_extra_info") or {}).items():
++                if k != "score" and isinstance(v, (int, float)):
++                    reward_info[k].append(float(v))
++        for k, vals in reward_info.items():
++            metrics[f"reward/{k}/mean"] = float(np.mean(vals))
++
+         data = data.to_padded_tensor()
+         data["token_level_scores"] = data["rm_scores"]
+         if "token_level_rewards" not in data:
+--- a/verl/trainer/ppo/v1/utils.py
++++ b/verl/trainer/ppo/v1/utils.py
+@@ -15,6 +15,7 @@
+ from typing import Any
+ 
+ import numpy as np
++import os
+ import torch
+ 
+ from verl.protocol import DataProto
+@@ -210,6 +211,58 @@
+ 
+     # scatter final scores to all rows in batch data
+     scores = final_scores[row_to_local_index]
++
++    # InSync: multi-turn credit. Each turn is its own row, so the trajectory advantage A_i = R_i - Rbar is split over
++    # its K_i turns (summing to A_i) instead of being replicated on every turn.
++    #   INSYNC_CREDIT=episode: A_i / K_i on every turn.
++    #   INSYNC_CREDIT=turn (default, turn-level credit): (S_i - Sbar)/K_i - P_i * w_it + Pbar/K_i with
++    #     w_it = v_it/V_i (1/K_i when V_i = 0), where P_i = S_i - R_i is the effective (success-floored) penalty, so
++    #     violating turns carry the penalty. Needs per-row turn_violations / traj_success / traj_p_eff (set by the
++    #     agent loop); a session whose turn_violations are -1 (not attributable) falls back to A_i / K_i. A multi-turn
++    #     batch without these fields is an error (it would silently train with episode credit).
++    # Finally every row is scaled by Kbar = rows / sessions, so token-mean aggregation keeps the single-turn
++    # gradient scale (K_i = Kbar = 1 for single-turn rollouts, where nothing changes).
++    session_rows = Counter(row_session_keys)
++    scores = scores * torch.tensor([1.0 / session_rows[k] for k in row_session_keys], dtype=scores.dtype,
++                                   device=scores.device)
++    ntb = getattr(data, "non_tensor_batch", {}) or {}
++    tv, ts, tpe = ntb.get("turn_violations"), ntb.get("traj_success"), ntb.get("traj_p_eff")
++    credit = os.environ.get("INSYNC_CREDIT", "turn")
++    if credit not in ("episode", "turn"):
++        raise ValueError(f"INSYNC_CREDIT={credit!r}: expected 'episode' or 'turn'")
++    has_fields = tv is not None and ts is not None and tpe is not None and len(tv) == len(row_session_keys)
++    if credit == "turn" and not has_fields and len(row_session_keys) > len(session_rows):
++        raise RuntimeError("INSYNC_CREDIT=turn, but this multi-turn batch has no turn_violations / traj_success / "
++                           "traj_p_eff fields (agent loop extra_fields -> trainer_base._compute_advantage)")
++    data.meta_info["insync_per_turn_credit"] = float(credit == "turn" and has_fields)
++    if credit == "turn" and has_fields:
++        tv = [int(x) for x in tv]
++        sess_v, sess_s, sess_p, sess_uid, sess_ok = {}, {}, {}, {}, {}
++        for i, sk in enumerate(row_session_keys):
++            sess_ok[sk] = sess_ok.get(sk, True) and tv[i] >= 0
++            sess_v[sk] = sess_v.get(sk, 0) + max(tv[i], 0)
++            sess_s[sk] = float(ts[i])
++            sess_p[sk] = float(tpe[i])
++            sess_uid[sk] = batch_keys[i].rsplit("_", 2)[0]
++        by_uid: dict[str, list[str]] = {}
++        for sk, u in sess_uid.items():
++            by_uid.setdefault(u, []).append(sk)
++        sbar = {u: sum(sess_s[k] for k in ks) / len(ks) for u, ks in by_uid.items()}
++        pbar = {u: sum(sess_p[k] for k in ks) / len(ks) for u, ks in by_uid.items()}
++        rows = []
++        for i, sk in enumerate(row_session_keys):
++            u, k_i, v_i = sess_uid[sk], session_rows[sk], sess_v[sk]
++            w = (tv[i] / v_i) if (sess_ok[sk] and v_i > 0) else (1.0 / k_i)
++            rows.append((sess_s[sk] - sbar[u]) / k_i - sess_p[sk] * w + pbar[u] / k_i)
++        scores = torch.tensor(rows, dtype=scores.dtype, device=scores.device)
++    kbar = len(row_session_keys) / max(1, len(session_rows))
++    scores = scores * kbar
++    if data.meta_info["insync_per_turn_credit"]:   # mean advantage the actor sees on turns with / without a violation
++        bad = [tv[i] > 0 for i in range(len(row_session_keys))]
++        for name, sel in (("violating", True), ("clean", False)):
++            vals = [float(a) for a, b in zip(scores.tolist(), bad) if b == sel]
++            if vals:
++                data.meta_info[f"insync_adv_{name}_turn"] = float(np.mean(vals))
+     scores = scores.unsqueeze(-1) * data.batch["response_mask"]
+ 
+     data.batch["advantages"] = scores
+--- a/verl/utils/torch_functional.py
++++ b/verl/utils/torch_functional.py
+@@ -198,11 +198,21 @@
+         logprobs_labels = logits_labels - logsumexp_values  # log_softmax(x_i) = x_i - logsumexp(x)
+     else:
+         # logsumexp approach is unstable with bfloat16, fall back to slightly less efficent approach
++        # InSync: also chunk over the sequence dim (a ~10k-token row x 150k+ vocab needs multi-GB blocks).
++        _CHUNK = 1024
+         logprobs_labels = []
+         for row_logits, row_labels in zip(logits, labels, strict=True):  # loop to reduce peak mem consumption
+-            row_logprobs = F.log_softmax(row_logits, dim=-1)
+-            row_logprobs_labels = row_logprobs.gather(dim=-1, index=row_labels.unsqueeze(-1)).squeeze(-1)
+-            logprobs_labels.append(row_logprobs_labels)
++            if row_labels.dim() == 0:  # 2-D input: row is a single token's logits
++                row_logprobs = F.log_softmax(row_logits, dim=-1)
++                logprobs_labels.append(row_logprobs.gather(dim=-1, index=row_labels.unsqueeze(-1)).squeeze(-1))
++                continue
++            pieces = []
++            for i in range(0, row_logits.shape[0], _CHUNK):
++                piece_logprobs = F.log_softmax(row_logits[i : i + _CHUNK], dim=-1)
++                pieces.append(
++                    piece_logprobs.gather(dim=-1, index=row_labels[i : i + _CHUNK].unsqueeze(-1)).squeeze(-1)
++                )
++            logprobs_labels.append(torch.cat(pieces))
+         logprobs_labels = torch.stack(logprobs_labels)
+     return logprobs_labels
+ 
+--- a/verl/workers/engine_workers.py
++++ b/verl/workers/engine_workers.py
+@@ -695,6 +695,7 @@
+     @_with_routing_replay_flag(enabled=False)
+     def compute_ref_log_prob(self, data: TensorDict) -> TensorDict:
+         output = self.ref.infer_batch(data=data)
++        aggressive_empty_cache(force_sync=True)  # InSync: release allocator cache for the colocated vLLM
+         return output.cpu() if output is not None else None
+ 
+     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+@@ -702,7 +703,7 @@
+     @_with_routing_replay_flag(enabled=True)
+     def compute_log_prob(self, data: TensorDict) -> TensorDict:
+         output = self.actor.infer_batch(data)
+-
++        aggressive_empty_cache(force_sync=True)  # InSync: release allocator cache for the colocated vLLM
+         return output.cpu() if output is not None else None
+ 
+     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+@@ -712,12 +713,14 @@
+     @_with_routing_replay_flag(enabled=True)
+     def update_actor(self, data: TensorDict) -> TensorDict:
+         output = self.actor.train_mini_batch(data=data)
++        aggressive_empty_cache(force_sync=True)  # InSync: release allocator cache for the colocated vLLM
+         return output.cpu() if output is not None else None
+ 
+     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
+         assert "actor" in self.role, "load_checkpoint only support actor role"
+         self.actor.load_checkpoint(local_path, hdfs_path, del_local_after_load)
++        aggressive_empty_cache(force_sync=True)  # InSync: release allocator cache for the colocated vLLM
+ 
+     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
+--- a/verl/workers/rollout/vllm_rollout/vllm_async_server.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+@@ -631,6 +631,11 @@
+             extra_args["kv_transfer_params"] = kv_transfer_params
+             sampling_params["extra_args"] = extra_args
+ 
++        # InSync: the plain dict set by agent_loop_tq.py (each request arrives as its own copy) -> StructuredOutputsParams
++        if "structured_outputs" in sampling_params:
++            from vllm.sampling_params import StructuredOutputsParams
++
++            sampling_params["structured_outputs"] = StructuredOutputsParams(**sampling_params["structured_outputs"])
+         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
+         prompt_ids = qwen2_5_vl_dedup_image_tokens(prompt_ids, self.model_config.processor)
+         multi_modal_data = {}

@@ -1,0 +1,42 @@
+# Headless X server for AI2-THOR: one X screen per GPU (display :1, screens 1.0, 1.1, ...). Add one Device/Screen
+# pair per GPU; BusID from `nvidia-smi --query-gpu=pci.bus_id --format=csv` (hex -> decimal, e.g. 00000000:23:00.0 ->
+# PCI:35:0:0). Each THOR window gets a 520x520 tile of its screen: a 4096x4096 screen holds 45 tiles; drivers that cap
+# the screen at 2560x1600 hold 13 tiles at EB_X_PITCH=512.
+#   sudo Xorg :1 -config xorg.conf -noreset +extension GLX -maxclients 512 &
+Section "ServerLayout"
+    Identifier "Layout0"
+    Screen 0 "Screen0" 0 0
+    Screen 1 "Screen1" 0 0
+EndSection
+Section "Device"
+    Identifier "Device0"
+    Driver "nvidia"
+    VendorName "NVIDIA Corporation"
+    BusID "PCI:1:0:0"
+EndSection
+Section "Screen"
+    Identifier "Screen0"
+    Device "Device0"
+    DefaultDepth 24
+    Option "AllowEmptyInitialConfiguration" "True"
+    SubSection "Display"
+        Depth 24
+        Virtual 4096 4096
+    EndSubSection
+EndSection
+Section "Device"
+    Identifier "Device1"
+    Driver "nvidia"
+    VendorName "NVIDIA Corporation"
+    BusID "PCI:35:0:0"
+EndSection
+Section "Screen"
+    Identifier "Screen1"
+    Device "Device1"
+    DefaultDepth 24
+    Option "AllowEmptyInitialConfiguration" "True"
+    SubSection "Display"
+        Depth 24
+        Virtual 4096 4096
+    EndSubSection
+EndSection
