@@ -18,7 +18,7 @@
 
 <p align="center"> InSync enables the System 2 planner to understand System 1's execution.<br></p>
 
-https://github.com/user-attachments/assets/e5c2c0ea-b204-4063-9036-d9c807e373a4
+https://github.com/user-attachments/assets/0d568f27-8476-4458-99eb-315bc94dc716
 
 ## 💡 The idea
 
