@@ -3,8 +3,7 @@
 <h3 align="center">Aligning System 1 and System 2 in Agentic Robotics via Reinforcement Learning</h3>
 
 <p align="center">
-  <a href="assets/insync_paper.pdf"><img src="https://img.shields.io/badge/Paper-PDF-B31B1B?style=for-the-badge&logo=adobeacrobatreader&logoColor=white" alt="Paper (PDF)"></a>
-  <a href="https://www.alphaxiv.org/abs/2612.insync"><img src="https://img.shields.io/badge/alphaXiv-7A1F1F?style=for-the-badge" alt="InSync on alphaXiv"></a>
+  <a href="https://arxiv.org/abs/2612.04415"><img src="https://img.shields.io/badge/arXiv-2612.04415-B31B1B?style=for-the-badge&logo=arxiv&logoColor=white" alt="arXiv:2612.04415"></a>
   <a href="https://InSync-robotics.github.io"><img src="https://img.shields.io/badge/Project_Page-E8692D?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Project page"></a>
   <a href="https://huggingface.co/insync-robotics"><img src="https://img.shields.io/badge/Models_%26_Data-FCD022?style=for-the-badge&logo=huggingface&logoColor=000" alt="Models and data on Hugging Face"></a>
 </p>
@@ -122,14 +121,13 @@ The InSync planners and the EB-ALFRED training data are on Hugging Face, under [
 ## 📝 Citation
 
 ```bibtex
-@misc{yu2026insync,
+@article{yu2026insync,
   title        = {InSync: Aligning System 1 and System 2 in Agentic Robotics via Reinforcement Learning},
   author       = {Yu, Junwei and Wu, Tsung-Han and Wang, Zirui and Zhao, Fangzhou and
                   Li, Guanyou and Gonzalez, Joseph E. and Yala, Adam and Chan, David M. and
                   Wang, XuDong and Darrell, Trevor},
-  year         = {2026},
-  howpublished = {alphaXiv},
-  url          = {https://www.alphaxiv.org/abs/2612.insync}
+  journal      = {arXiv preprint arXiv:2612.04415},
+  year         = {2026}
 }
 ```
 
