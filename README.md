@@ -94,7 +94,7 @@ The GRPO and InSync planners are trained with Cosmos3-Nano-Policy as System 1.
 
 ### Zero-shot to another benchmark: LIBERO-PRO
 
-With the RoboLab planners, success stays close to π<sub>0.5</sub> alone (27.9 vs 25.4 SR) while inconsistency falls from 18.6 (zero-shot planner) to 5.9 with InSync ([all rows](libero/README.md#expected-results)).
+With the RoboLab planners, success stays close to π<sub>0.5</sub> alone (27.9 vs 25.4 SR) while inconsistency falls from 18.6 (zero-shot planner) to 5.9 with InSync ([all rows](libero/README.md#results)).
 
 ## 📦 Models and data
 
