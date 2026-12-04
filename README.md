@@ -6,6 +6,8 @@
   <a href="https://arxiv.org/abs/2612.04415"><img src="https://img.shields.io/badge/arXiv-2612.04415-B31B1B?style=for-the-badge&logo=arxiv&logoColor=white" alt="arXiv:2612.04415"></a>
   <a href="https://InSync-robotics.github.io"><img src="https://img.shields.io/badge/Project_Page-E8692D?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Project page"></a>
   <a href="https://huggingface.co/insync-robotics"><img src="https://img.shields.io/badge/Models_%26_Data-FCD022?style=for-the-badge&logo=huggingface&logoColor=000" alt="Models and data on Hugging Face"></a>
+  <br>
+  <a href="https://paperswithcode.co/api/v1/papers/2612.04415/leaderboard-badge-link?eval=52189"><img src="https://paperswithcode.co/api/v1/papers/2612.04415/leaderboard-badge.svg?eval=52189&live=1" alt="Papers with Code: #2 on RoboLab-120"></a>
 </p>
 
 <p align="center">
